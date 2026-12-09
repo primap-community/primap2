@@ -6,7 +6,9 @@ source priorities and matching algorithms.
 """
 
 from ._compose import compose
+from ._extrapolation_wrapper import create_extrapolated_source
 from ._models import (
+    ExtrapPriorityDefinition,
     PriorityDefinition,
     StrategyDefinition,
 )
@@ -15,16 +17,34 @@ from ._strategies.gaps import FitParameters
 from ._strategies.global_least_squares import GlobalLSStrategy
 from ._strategies.local_trends import LocalTrendsStrategy
 from ._strategies.substitution import SubstitutionStrategy
+from ._strategy_rules import (
+    BoolValue,
+    ParameterConstraint,
+    ParameterRange,
+    RuleSet,
+    RuleViolation,
+    StrategyRule,
+    check_compliance,
+)
 from ._wrapper import create_composite_source
 
 __all__ = [
+    "BoolValue",
+    "ExtrapPriorityDefinition",
     "FitParameters",
     "GlobalLSStrategy",
     "LocalTrendsStrategy",
+    "ParameterConstraint",
+    "ParameterRange",
     "PriorityDefinition",
+    "RuleSet",
+    "RuleViolation",
     "StrategyDefinition",
+    "StrategyRule",
     "StrategyUnableToProcess",
     "SubstitutionStrategy",
+    "check_compliance",
     "compose",
     "create_composite_source",
+    "create_extrapolated_source",
 ]

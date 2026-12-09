@@ -57,15 +57,24 @@ source priorities and matching algorithms.
 .. autosummary::
     :toctree: generated_csg/
 
+    csg.BoolValue
+    csg.ExtrapPriorityDefinition
     csg.FitParameters
     csg.GlobalLSStrategy
     csg.LocalTrendsStrategy
+    csg.ParameterConstraint
+    csg.ParameterRange
     csg.PriorityDefinition
+    csg.RuleSet
+    csg.RuleViolation
     csg.StrategyDefinition
+    csg.StrategyRule
     csg.StrategyUnableToProcess
     csg.SubstitutionStrategy
+    csg.check_compliance
     csg.compose
     csg.create_composite_source
+    csg.create_extrapolated_source
 
 
 .. currentmodule:: xarray
