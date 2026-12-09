@@ -223,14 +223,17 @@ complete_result_ds
 
 The {py:func}`primap2.csg.create_extrpolated_source` function extends the functionality of
 {py:func}`primap2.csg.create_composite_source` to also allow the use of data for different coordinate
-values. We call this "extrapolation" as it is often used to extand time-series far into the past where
+values. We call this "extrapolation" as it is often used to extend time-series far into the past where
 only low resolution datasets exist. {py:func}`primap2.csg.create_extrpolated_source` takes an extended
 priority definition {py.class}`primap2.csg.ExtrapPriorityDefinition` which allows to specify a "mapping" field in each priority step which defines coordinate value mappings for individual coordinates and priority steps.
 
 The function uses the mapping information to copy time-series to the according coordinate values to enable their use in the csg.
 
 The function takes the same inputs as {py:func}`primap2.csg.create_composite_source` with the exception
-of the priority definition which is an instance of {py:class}`primap2.csg.ExtrapPriorityDefinition`.
+of the priority definition which is an instance of {py:class}`primap2.csg.ExtrapPriorityDefinition` and an additional
+parameter `check_strategies` which controls if the {py:class}`primap2.csg.StrategyDefinition` passed in the parameter
+`strategy_definition` is checked against the rules for safe extrapolation strategies. More on the rules below.
+
 
 ```{code-cell} ipython3
 extrap_priority_definition = primap2.csg.ExtrapPriorityDefinition(
@@ -286,6 +289,7 @@ complete_result_ds = primap2.csg.create_extrapolated_source(
     limit_coords=limit_coords,
     time_range=time_range,
     metadata=metadata,
+    check_strategies=False,
     progress_bar=None,
 )
 
@@ -296,6 +300,142 @@ complete_result_ds
 ## Filling strategies
 Currently the following filling strategies are implemented
 * Global least square matching: {py:class}`primap2.csg.GlobalLSStrategy`
-* Local least square matching: {py:class}`primap2.csg.LocalLSStrategy`
 * Straight substitution: {py:class}`primap2.csg.SubstitutionStrategy`
 * Local trend matching: {py:class}`primap2.csg.LocalTrendsStrategy`
+
+## Compliance rules for Filling strategies
+
+The {py:mod}`primap2.csg` module provides a rule system to check a
+{py:class}`primap2.csg.StrategyDefinition` for compliance before the composite
+dataset is created. This is useful to enforce a set of policies on which filling
+strategies may be used and with which parameters. A use case already built into primap2
+is the check for safe rules for use with {py:func}`primap2.csg.create_extrapolated_source`,
+where we e.g. disallow the {py:class}:`primap2.csg.SubstitutionStrategy` because using unharmonized
+data from other categories, areas etc. is not a sensible operation for data completion.
+
+A rule is either an allow-list or a forbid-list:
+
+* An **allow-list** rule (`mode="allow"`) explicitly lists the strategy types and
+  parameter values that are allowed. All strategy types and parameter values that
+  are not listed are not allowed.
+* A **forbid-list** rule (`mode="forbid"`) explicitly lists the strategy types and
+  parameter values that are forbidden. All strategy types and parameter values that
+  are not listed are allowed.
+
+A {py:class}`primap2.csg.StrategyDefinition` is compliant with a set of rules if it
+violates none of them.
+
+### Strategy rules
+
+A {py:class}`primap2.csg.StrategyRule` restricts strategy types, parameter values, or
+both. Strategy types are the `type` attributes of the filling strategies, e.g.
+`"substitution"`, `"globalLS"` or `"localTrends"`.
+
+Parameters are addressed by name, and nested parameters can be addressed with
+dot-separated paths, e.g. `"fit_params.trend_length"`. The allowed or forbidden
+values of a parameter are described by parameter constraints:
+
+* {py:class}`primap2.csg.ParameterRange` — an inclusive range of numeric values, e.g.
+  `ParameterRange(name="fit_params.trend_length", min=5)` requires a trend length
+  of at least 5. Both bounds can be set, or one of them can be left open.
+* {py:class}`primap2.csg.BoolValue` — an exact boolean value, e.g.
+  `BoolValue(name="allow_shift", value=True)`.
+
+In allow mode, a strategy type that is not listed in `strategies` violates the rule,
+and the values of all listed parameters of an
+allowed strategy must satisfy all listed constraints — a strategy that is missing
+a listed parameter also violates the rule. In forbid mode, the listed strategy
+types and the listed parameter values are forbidden; a strategy that is missing a
+listed parameter is not a violation.
+
+```{code-cell} ipython3
+# Allow substitution and local trend strategies, and require a trend length
+# of at least 5 years for the local trend strategies.
+allow_rule = primap2.csg.StrategyRule(
+    mode="allow",
+    strategies=["substitution", "localTrends"],
+    parameters={
+        "localTrends": [
+            primap2.csg.ParameterRange(name="fit_params.trend_length", min=5),
+        ],
+    },
+)
+
+# Forbid global least squares strategies and local trend strategies that
+# allow negative values.
+forbid_rule = primap2.csg.StrategyRule(
+    mode="forbid",
+    strategies=["globalLS"],
+    parameters={
+        "localTrends": [
+            primap2.csg.BoolValue(name="allow_negative", value=True),
+        ],
+    },
+)
+```
+
+Rules can be grouped in a {py:class}`primap2.csg.RuleSet`, which a
+{py:class}`primap2.csg.StrategyDefinition` has to comply with as a whole:
+
+```{code-cell} ipython3
+rule_set = primap2.csg.RuleSet(rules=[allow_rule]).add(forbid_rule)
+
+len(rule_set)
+```
+
+### Checking compliance
+
+{py:func}`primap2.csg.check_compliance` checks a {py:class}`primap2.csg.StrategyDefinition`
+against a rule, an iterable of rules, or a {py:class}`primap2.csg.RuleSet`. It returns a
+list of {py:class}`primap2.csg.RuleViolation` with a human-readable description of each
+violation; an empty list means that the strategy definition is compliant.
+
+```{code-cell} ipython3
+# A strategy definition that complies with the rule set.
+strategy_definition = primap2.csg.StrategyDefinition(
+    strategies=[
+        ({}, primap2.csg.SubstitutionStrategy()),
+        (
+            {"area (ISO3)": "COL"},
+            primap2.csg.LocalTrendsStrategy(
+                fit_params=primap2.csg.FitParameters(trend_length=10)
+            ),
+        ),
+    ]
+)
+
+primap2.csg.check_compliance(strategy_definition, rule_set)
+```
+
+```{code-cell} ipython3
+# A strategy definition that violates the rules:
+# - the global least squares strategy is forbidden, and it is not in the
+#   allowed strategy types either. Each rule produces a violation.
+# - the trend length of the local trend strategy is less than 5 years
+strategy_definition = primap2.csg.StrategyDefinition(
+    strategies=[
+        ({}, primap2.csg.GlobalLSStrategy()),
+        (
+            {"area (ISO3)": "COL"},
+            primap2.csg.LocalTrendsStrategy(
+                fit_params=primap2.csg.FitParameters(trend_length=3)
+            ),
+        ),
+    ]
+)
+
+violations = primap2.csg.check_compliance(strategy_definition, rule_set)
+for violation in violations:
+    print(violation)
+```
+
+A typical way to enforce the rules, e.g. in a build script, is to raise an error
+if the strategy definition is not compliant:
+
+```{code-cell} ipython3
+def enforce_rules(strategy_definition, rules):
+    violations = primap2.csg.check_compliance(strategy_definition, rules)
+    if violations:
+        details = "\n".join(f"- {v}" for v in violations)
+        raise ValueError(f"strategy definition violates the rules:\n{details}")
+```

@@ -4,6 +4,7 @@ import logging
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 import primap2.csg
 from primap2.csg._extrapolation_wrapper import (
@@ -389,6 +390,7 @@ def test_create_extrapolated_source(caplog):
         limit_coords=test_limit_coords,
         time_range=test_time_range,
         progress_bar=None,
+        check_strategies=False,
         metadata=metadata,
     )
 
@@ -406,3 +408,17 @@ def test_create_extrapolated_source(caplog):
     data_comp = primap2.open_dataset(file_to_load)
 
     assert_ds_aligned_equal(data_comp, result, equal_nan=True)
+
+    with pytest.raises(
+        ValueError, match="'globalLS' does not satisfy the allowed constraint allow_shift = False"
+    ):
+        result = create_extrapolated_source(
+            input_data,
+            extrap_priority_definition=priority_definition,
+            strategy_definition=strategy_definition,
+            result_prio_coords=result_prio_coords,
+            limit_coords=test_limit_coords,
+            time_range=test_time_range,
+            progress_bar=None,
+            metadata=metadata,
+        )

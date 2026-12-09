@@ -4,7 +4,26 @@ import tqdm
 import xarray as xr
 
 from ._models import ExtrapPriorityDefinition, StrategyDefinition
+from ._strategy_rules import BoolValue, RuleSet, StrategyRule, check_compliance
 from ._wrapper import create_composite_source
+
+# a default set of rules on strategies that are safe to use for extrapolation purposes
+csg_extrap_rules = RuleSet(
+    rules=[
+        StrategyRule(
+            mode="allow",
+            strategies=["localTrends", "globalLS", "localLS"],
+            parameters={
+                "localLS": [
+                    BoolValue(name="allow_shift", value=False),
+                ],  # TODO: finalize after strategy is merged
+                "globalLS": [
+                    BoolValue(name="allow_shift", value=False),
+                ],
+            },
+        ),
+    ]
+)
 
 
 def create_extrapolated_source(
@@ -15,6 +34,7 @@ def create_extrapolated_source(
     limit_coords: dict[str, str | list[str]] | None = None,
     time_range: tuple[str | np.datetime64, str | np.datetime64] | pd.DatetimeIndex | None = None,
     metadata: dict[str, str] | None = None,
+    check_strategies: bool = True,
     progress_bar: type[tqdm.tqdm] | None = tqdm.tqdm,
 ) -> xr.Dataset:
     """Create a composite data source including the use of data from different coordinate values.
@@ -77,6 +97,9 @@ def create_extrapolated_source(
         the time coordinate of the input dataset will be used.
     metadata
         Set metadata values such as title and references.
+    check_strategies
+        If True the strategies will be checked for compliance with safe strategies
+        and parameters for use with extrapolation.
     progress_bar
         By default, show progress bars using the tqdm package during the
         operation. If None, don't show any progress bars. You can supply a class
@@ -87,6 +110,19 @@ def create_extrapolated_source(
         xr.Dataset with composed data according to the given priority and strategy
         definitions
     """
+    # check if strategies are safe to use
+    if check_strategies:
+        violations = check_compliance(
+            strategy_definition=strategy_definition,
+            rules=csg_extrap_rules,
+        )
+        if len(violations) > 0:
+            message = (
+                "Found strategies not safe for extrapolation use: "
+                f"{[rule.__str__() for rule in violations]}"
+            )
+            raise ValueError(message)
+
     # copy timeseries to the coordinate values they will be used for
     input_ds = _csg_extrapolation_prepare_data(input_ds, extrap_priority_definition)
 
