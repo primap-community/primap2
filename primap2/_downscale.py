@@ -8,11 +8,24 @@ from loguru import logger
 
 from ._accessor_base import BaseDataArrayAccessor, BaseDatasetAccessor
 from ._aggregate import select_no_scalar_dimension
+from ._processing_info import (
+    combine_histories,
+    ensure_complete_processing_info,
+    ensure_complete_processing_info_of_other,
+    has_processing_info,
+    processing_variable_name,
+    record_step,
+)
 from ._types import DimOrDimsT
 from ._units import ureg
 
 # Needed for downscaling operations
 xr.set_options(use_numbagg=True)
+
+# TODO:
+#  Make sure sel is used everywhere
+#  harmonize the treatment of processing info and the order of operations in
+#   general (use of "tracked" etc)
 
 
 def _deprecated_skipna_false_with_evaluation_dims(
@@ -678,17 +691,15 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         -------
         downscaled: xr.Dataset
         """
-        if self._ds.pr.has_processing_info():
-            raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
-            )
-
         skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
 
-        downscaled = self._ds.copy()
-        for var in self._ds.data_vars:
-            downscaled[var] = downscaled[var].pr.downscale_timeseries(
+        tracked = has_processing_info(self._ds)
+        ensure_complete_processing_info(self._ds)
+        data = self._ds.pr.without_processing_info()
+        downscaled = data.copy()
+        contents = {dim: list(basket_contents)}
+        for var in data.data_vars:
+            downscaled[var] = data[var].pr.downscale_timeseries(
                 dim=dim,
                 basket=basket,
                 basket_contents=basket_contents,
@@ -698,6 +709,22 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
                 skipna=skipna,
                 min_count=min_count,
                 tolerance=tolerance,
+            )
+            if not tracked:
+                continue
+            processing_infos = self._ds[processing_variable_name(var)]
+            downscaled[processing_variable_name(var)] = record_step(
+                downscaled[var],
+                previous=[(data[var], processing_infos)],
+                # the shares are derived from all basket contents
+                parents=[
+                    processing_infos.pr.loc[{dim: basket}],
+                    combine_histories(
+                        processing_infos.pr.loc[contents], dim, data=data[var].pr.loc[contents]
+                    ),
+                ],
+                function="downscale_timeseries",
+                description=f"downscaled from {dim}={basket!r}",
             )
 
         return downscaled
@@ -783,15 +810,9 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         -------
         downscaled: xr.Dataset
         """
-        if self._ds.pr.has_processing_info():
-            raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
-            )
-
+        data = self._ds.pr.without_processing_info()
+        ds_sel = select_no_scalar_dimension(data, sel)
         skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
-
-        ds_sel = select_no_scalar_dimension(self._ds, sel)
 
         downscaled = _downscale_gas_timeseries_core(
             basket_da=ds_sel[basket],
@@ -805,109 +826,33 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
             tolerance=tolerance,
         )
 
-        return self._ds.pr.fillna(downscaled)
+        result = data.pr.fillna(downscaled)
+        if not has_processing_info(self._ds):
+            return result
 
-    def downscale_gas_timeseries_with_external_key(
-        self,
-        *,
-        basket: Hashable,
-        basket_contents: Sequence[Hashable],
-        ds_key: xr.Dataset,
-        sel: dict[Hashable, Sequence] | None = None,
-        skipna_evaluation_dims: DimOrDimsT | None = None,
-        skipna: bool | None = None,
-        min_count: int | None = None,
-    ) -> xr.Dataset:
-        """Downscale a gas basket defined on a broader timeseries to its contents
-        known only in an additional key timeseries.
+        ensure_complete_processing_info(self._ds)
+        processing = {var: self._ds[processing_variable_name(var)] for var in data.data_vars}
+        parents = [
+            processing[basket],
+            # the shares are derived from all basket contents
+            combine_histories(
+                xr.concat([processing[var] for var in basket_contents], "variable"),
+                "variable",
+                data=xr.concat([data[var].pr.dequantify() for var in basket_contents], "variable"),
+            ),
+        ]
+        for var in result.data_vars:
+            if var in basket_contents:
+                processing[var] = record_step(
+                    result[var],
+                    previous=[(data[var], processing[var])],
+                    parents=parents,
+                    function="downscale_gas_timeseries",
+                    description=f"downscaled from {basket!r}",
+                )
+            result[processing_variable_name(var)] = processing[var]
 
-        This is useful if you have data for many points in time for a gas basket, for
-        example KYOTOGHG, and higher-resolution data (e.g. the individual green house
-        gases included in KYOTOGHG) for only a few points in time.
-        From any time points where all the basket contents are known, the relative
-        shares of the basket contents are determined, and then interpolated linearly
-        and extrapolated constantly to the full timeseries. The shares are then
-        used to downscale the basket to its contents, which is used to fill gaps in the
-        timeseries of the basket contents.
-        Basket contents are converted to the units of the basket for downscaling, and
-        converted back afterwards; for both conversions the gwp conversions of the
-        basket are used.
-
-        If the data to downscale contains only 0 and NaN, the result will be all
-        zero timeseries, unless all data points of a basket content are NaN, in which
-        case the resulting downscaled time series will be NaN as well. If the data are 0
-        only for individual basket and basket_content values, the resulting downscaled
-        data points are zero but the shares for other years are not influenced
-
-        Parameters
-        ----------
-        basket: str
-          The name of the gas basket for which values are known at higher temporal
-          resolution and/or for a wider range. A value from ``ds.keys()``.
-        basket_contents: list of str
-          The name of the gases in the gas basket. The sum of all basket_contents
-          equals the basket. Values from ``ds.keys()``.
-        ds_key: xr.Dataset
-          Dataset with the time-series for individual gases used to calculate shares to
-          downscale the basket time-series
-        sel: Selection dict, optional
-          If the downscaling should only be done on a subset of the Dataset while
-          retaining all other values unchanged, give a selection dictionary. The
-          downscaling will be done on ``ds.loc[sel]``.
-        skipna_evaluation_dims: str or list of str, optional
-          Dimension(s) to evaluate along to determine if values should be skipped.
-          Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
-          If all values along the specified dimensions are NA, the values are skipped,
-          other NA values are not skipped and will lead to NA in the corresponding
-          result.
-        skipna: bool, optional
-          If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
-          missing values lead to NA in the sum. By default (``None``), missing values are
-          skipped for float dtypes; other dtypes either do not have a sentinel missing value
-          (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
-          ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
-          supplied.
-        min_count: int, optional
-          The minimal number of non-NA values in a sum that is necessary for a non-NA
-          result. This only has an effect if NA values are skipped, i.e. it has no effect
-          if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
-          values are skipped, so that summing only NA values gives NA. As an example: you
-          sum data for a region for a certain sector, gas and year. If ``skipna=False``,
-          all countries in the region need to have non-NA data for that sector, gas,
-          year combination. If ``skipna=True`` and ``min_count=1`` then one country with
-          non-NA data is enough for a non-NA result. All NA values will be treated as
-          zero. If ``min_count=0`` all NA values will be treated as zero
-          also if there is no single non-NA value in the data that is to be summed.
-
-        Returns
-        -------
-        downscaled: xr.Dataset
-        """
-        if self._ds.pr.has_processing_info():
-            raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
-            )
-
-        skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
-
-        ds_in_sel = select_no_scalar_dimension(self._ds, sel)
-
-        ds_key_sel = select_no_scalar_dimension(ds_key, sel)
-
-        downscaled = _downscale_gas_timeseries_core(
-            basket_da=ds_in_sel[basket],
-            basket_contents_ds=ds_key_sel[basket_contents],
-            basket=basket,
-            basket_contents=basket_contents,
-            check_consistency=False,
-            skipna_evaluation_dims=skipna_evaluation_dims,
-            skipna=skipna,
-            min_count=min_count,
-            check_alignment=True,
-        )
-
-        return self._ds.pr.merge(downscaled, error_on_discrepancy=False)
+        return result
 
     def downscale_timeseries_with_external_key(
         self,
@@ -994,17 +939,18 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
 
         Returns
         -------
-        downscaled: xr.Dataset
+        xr.Dataset
+            A new dataset with variables downscaled along `dim` using the provided shares.
         """
-        if self._ds.pr.has_processing_info():
-            raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
-            )
-
         skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
-        downscaled = self._ds.copy()
-        for var in self._ds.data_vars:
+
+        tracked = has_processing_info(self._ds)
+        ensure_complete_processing_info(self._ds)
+        ensure_complete_processing_info_of_other(self._ds, ds_key)
+
+        data = self._ds.pr.without_processing_info()
+        downscaled = data.copy()
+        for var in data.data_vars:
             if var in ds_key.data_vars:
                 downscaled = downscaled.pr.merge(
                     downscaled[var].pr.downscale_timeseries_with_external_key(
@@ -1022,7 +968,153 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
                 logger.warning(f"{var} is not in reference data. Skipping it")
                 continue
 
+        if not tracked:
+            return downscaled
+
+        contents = {dim: list(basket_contents)}
+        for var in downscaled.data_vars:
+            name = processing_variable_name(var)
+            processing_infos = self._ds[name]
+            downscaled[name] = record_step(
+                downscaled[var],
+                previous=[(self._ds[var], processing_infos)],
+                parents=[
+                    processing_infos.pr.loc[{dim: basket}],
+                    # the shares are normalised over all basket contents
+                    combine_histories(
+                        ds_key[name].pr.loc[contents],
+                        dim,
+                        data=ds_key[var].pr.loc[contents],
+                    ),
+                ],
+                function="downscale_timeseries_with_external_key",
+                description=f"downscaled from {dim}={basket!r} using external key",
+            )
+
         return downscaled
+
+    def downscale_gas_timeseries_with_external_key(
+        self,
+        *,
+        basket: Hashable,
+        basket_contents: Sequence[Hashable],
+        ds_key: xr.Dataset,
+        sel: dict[Hashable, Sequence] | None = None,
+        skipna_evaluation_dims: DimOrDimsT | None = None,
+        skipna: bool | None = None,
+        min_count: int | None = None,
+    ) -> xr.Dataset:
+        """Downscale a gas basket defined on a broader timeseries to its contents
+        known only in an additional key timeseries.
+
+        This is useful if you have data for many points in time for a gas basket, for
+        example KYOTOGHG, and higher-resolution data (e.g. the individual green house
+        gases included in KYOTOGHG) for only a few points in time.
+        From any time points where all the basket contents are known, the relative
+        shares of the basket contents are determined, and then interpolated linearly
+        and extrapolated constantly to the full timeseries. The shares are then
+        used to downscale the basket to its contents, which is used to fill gaps in the
+        timeseries of the basket contents.
+        Basket contents are converted to the units of the basket for downscaling, and
+        converted back afterwards; for both conversions the gwp conversions of the
+        basket are used.
+
+        If the data to downscale contains only 0 and NaN, the result will be all
+        zero timeseries, unless all data points of a basket content are NaN, in which
+        case the resulting downscaled time series will be NaN as well. If the data are 0
+        only for individual basket and basket_content values, the resulting downscaled
+        data points are zero but the shares for other years are not influenced
+
+        Parameters
+        ----------
+        basket: str
+          The name of the gas basket for which values are known at higher temporal
+          resolution and/or for a wider range. A value from ``ds.keys()``.
+        basket_contents: list of str
+          The name of the gases in the gas basket. The sum of all basket_contents
+          equals the basket. Values from ``ds.keys()``.
+        ds_key: xr.Dataset
+          Dataset with the time-series for individual gases used to calculate shares to
+          downscale the basket time-series
+        sel: Selection dict, optional
+          If the downscaling should only be done on a subset of the Dataset while
+          retaining all other values unchanged, give a selection dictionary. The
+          downscaling will be done on ``ds.loc[sel]``.
+        skipna_evaluation_dims: str or list of str, optional
+          Dimension(s) to evaluate along to determine if values should be skipped.
+          Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
+          If all values along the specified dimensions are NA, the values are skipped,
+          other NA values are not skipped and will lead to NA in the corresponding
+          result.
+        skipna: bool, optional
+          If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+          missing values lead to NA in the sum. By default (``None``), missing values are
+          skipped for float dtypes; other dtypes either do not have a sentinel missing value
+          (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+          ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+          supplied.
+        min_count: int, optional
+          The minimal number of non-NA values in a sum that is necessary for a non-NA
+          result. This only has an effect if NA values are skipped, i.e. it has no effect
+          if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+          values are skipped, so that summing only NA values gives NA. As an example: you
+          sum data for a region for a certain sector, gas and year. If ``skipna=False``,
+          all countries in the region need to have non-NA data for that sector, gas,
+          year combination. If ``skipna=True`` and ``min_count=1`` then one country with
+          non-NA data is enough for a non-NA result. All NA values will be treated as
+          zero. If ``min_count=0`` all NA values will be treated as zero
+          also if there is no single non-NA value in the data that is to be summed.
+
+        Returns
+        -------
+        downscaled: xr.Dataset
+        """
+        data = self._ds.pr.without_processing_info()
+        key = ds_key.pr.without_processing_info()
+        ds_sel = select_no_scalar_dimension(data, sel)
+        ds_key_sel = select_no_scalar_dimension(key, sel)
+        skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
+
+        downscaled = _downscale_gas_timeseries_core(
+            basket_da=ds_sel[basket],
+            basket_contents_ds=ds_key_sel[basket_contents],
+            basket=basket,
+            basket_contents=basket_contents,
+            check_consistency=False,
+            skipna_evaluation_dims=skipna_evaluation_dims,
+            skipna=skipna,
+            min_count=min_count,
+            check_alignment=True,
+        )
+
+        result = data.pr.merge(downscaled)
+        if not has_processing_info(self._ds):
+            return result
+
+        ensure_complete_processing_info(self._ds)
+        ensure_complete_processing_info_of_other(self._ds, ds_key)
+        processing = {var: self._ds[processing_variable_name(var)] for var in data.data_vars}
+        parents = [
+            processing[basket],
+            # the shares are derived from all basket contents
+            combine_histories(
+                xr.concat([processing[var] for var in basket_contents], "variable"),
+                "variable",
+                data=xr.concat([data[var].pr.dequantify() for var in basket_contents], "variable"),
+            ),
+        ]
+        for var in result.data_vars:
+            if var in basket_contents:
+                processing[var] = record_step(
+                    result[var],
+                    previous=[(data[var], processing[var])],
+                    parents=parents,
+                    function="downscale_gas_timeseries",
+                    description=f"downscaled from {basket!r}",
+                )
+            result[processing_variable_name(var)] = processing[var]
+
+        return result
 
 
 def generate_error_message(da_error: xr.DataArray) -> str:
