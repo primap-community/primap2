@@ -11,9 +11,10 @@ Top-level API
 
     Not
     ProcessingStepDescription
-    TimeseriesProcessingDescription
+    TimeRange
     accessors
     open_dataset
+    records_processing_step
     ureg
 
 
@@ -61,9 +62,11 @@ source priorities and matching algorithms.
     csg.ExtrapPriorityDefinition
     csg.FitParameters
     csg.GlobalLSStrategy
+    csg.LocalLSStrategy
     csg.LocalTrendsStrategy
     csg.ParameterConstraint
     csg.ParameterRange
+    csg.MatchParameters
     csg.PriorityDefinition
     csg.RuleSet
     csg.RuleViolation
@@ -124,6 +127,7 @@ Methods
     DataArray.pr.set
     DataArray.pr.sum
     DataArray.pr.to_df
+    DataArray.pr.with_creation_step
 
 
 Dataset
@@ -180,6 +184,8 @@ Methods
     Dataset.pr.gas_basket_contents_sum
     Dataset.pr.has_processing_info
     Dataset.pr.merge
+    Dataset.pr.processing_info
+    Dataset.pr.processing_step
     Dataset.pr.quantify
     Dataset.pr.remove_processing_info
     Dataset.pr.set
@@ -187,3 +193,7 @@ Methods
     Dataset.pr.to_df
     Dataset.pr.to_interchange_format
     Dataset.pr.to_netcdf
+    Dataset.pr.used_sources
+    Dataset.pr.with_creation_step
+    Dataset.pr.with_processing_info
+    Dataset.pr.without_processing_info
