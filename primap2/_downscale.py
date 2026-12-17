@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Hashable, Sequence
 
 import numpy as np
@@ -7,10 +8,39 @@ from loguru import logger
 
 from ._accessor_base import BaseDataArrayAccessor, BaseDatasetAccessor
 from ._aggregate import select_no_scalar_dimension
+from ._processing_info import (
+    combine_histories,
+    ensure_complete_processing_info,
+    ensure_complete_processing_info_of_other,
+    has_processing_info,
+    processing_variable_name,
+    record_step,
+)
+from ._types import DimOrDimsT
 from ._units import ureg
 
 # Needed for downscaling operations
 xr.set_options(use_numbagg=True)
+
+
+def _deprecated_skipna_false_with_evaluation_dims(
+    skipna: bool | None, skipna_evaluation_dims: DimOrDimsT | None
+) -> bool | None:
+    """Support the deprecated combination of skipna=False and skipna_evaluation_dims.
+
+    Previously, the downscaling functions required ``skipna=False`` to be passed
+    together with ``skipna_evaluation_dims``. Now, they follow the same rules as
+    ``pr.sum``, where only one of both may be given.
+    """
+    if skipna_evaluation_dims is not None and skipna is False:
+        warnings.warn(
+            "Passing skipna=False together with skipna_evaluation_dims is deprecated, "
+            "pass skipna_evaluation_dims alone instead.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        return None
+    return skipna
 
 
 class DataArrayDownscalingAccessor(BaseDataArrayAccessor):
@@ -22,8 +52,9 @@ class DataArrayDownscalingAccessor(BaseDataArrayAccessor):
         basket_contents: Sequence[Hashable],
         check_consistency: bool = True,
         sel: dict[Hashable, Sequence] | None = None,
-        skipna_evaluation_dims: Sequence[Hashable] | None = None,
-        skipna: bool = True,
+        skipna_evaluation_dims: DimOrDimsT | None = None,
+        skipna: bool | None = None,
+        min_count: int | None = None,
         tolerance: float = 0.01,
     ) -> xr.DataArray:
         """Downscale timeseries along a dimension using a basket defined on a broader timeseries.
@@ -64,17 +95,30 @@ class DataArrayDownscalingAccessor(BaseDataArrayAccessor):
           If the downscaling should only be done on a subset of the Dataset while
           retaining all other values unchanged, give a selection dictionary. The
           downscaling will be done on ``da.loc[sel]``.
-        skipna_evaluation_dims: list of str, optional
-          Dimensions which should be evaluated to determine if NA values should be
-          skipped entirely if missing fully. Only one of ``skipna`` and
-          ``skipna_evaluation_dims`` may be given, and because ``skipna`` defaults to
-          ``True``, you have to pass ``skipna=False`` explicitly when using
-          ``skipna_evaluation_dims``.
-        skipna: bool, default True
-          If true it will be passed on to xarray's ds.sum function with min_count=1
-          for the calculation of the basket.
-          The effect is that NA values in a sum will be ignored and treated as zero
-          in the sum unless all values are NA which results in NA.
+        skipna_evaluation_dims: str or list of str, optional
+          Dimension(s) to evaluate along to determine if values should be skipped.
+          Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
+          If all values along the specified dimensions are NA, the values are skipped,
+          other NA values are not skipped and will lead to NA in the corresponding
+          result.
+        skipna: bool, optional
+          If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+          missing values lead to NA in the sum. By default (``None``), missing values are
+          skipped for float dtypes; other dtypes either do not have a sentinel missing value
+          (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+          ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+          supplied.
+        min_count: int, optional
+          The minimal number of non-NA values in a sum that is necessary for a non-NA
+          result. This only has an effect if NA values are skipped, i.e. it has no effect
+          if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+          values are skipped, so that summing only NA values gives NA. As an example: you
+          sum data for a region for a certain sector, gas and year. If ``skipna=False``,
+          all countries in the region need to have non-NA data for that sector, gas,
+          year combination. If ``skipna=True`` and ``min_count=1`` then one country with
+          non-NA data is enough for a non-NA result. All NA values will be treated as
+          zero. If ``min_count=0`` all NA values will be treated as zero
+          also if there is no single non-NA value in the data that is to be summed.
         tolerance: float
           If given it overrides the default tolerance for deviations of sums of
           individual timeseries to given aggregate timeseries. Default is 0.01 (1%)
@@ -88,18 +132,12 @@ class DataArrayDownscalingAccessor(BaseDataArrayAccessor):
         basket_contents_da = da_sel.loc[{dim: basket_contents}]
         basket_da = da_sel.loc[{dim: basket}]
 
-        if skipna_evaluation_dims is not None:
-            if skipna:
-                raise ValueError(
-                    "Only one of 'skipna' and 'skipna_evaluation_dims' may be supplied, not both."
-                )
-            else:
-                skipna = None
+        skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
 
         basket_sum = basket_contents_da.pr.sum(
             dim=dim,
             skipna=skipna,
-            min_count=1,
+            min_count=min_count,
             skipna_evaluation_dims=skipna_evaluation_dims,
         )
 
@@ -139,7 +177,7 @@ class DataArrayDownscalingAccessor(BaseDataArrayAccessor):
             basket_sum = basket_contents_da.pr.sum(
                 dim=dim,
                 skipna=skipna,
-                min_count=1,
+                min_count=min_count,
                 skipna_evaluation_dims=skipna_evaluation_dims,
             )
 
@@ -229,8 +267,9 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         basket_contents: Sequence[Hashable],
         check_consistency: bool = True,
         sel: dict[Hashable, Sequence] | None = None,
-        skipna_evaluation_dims: Sequence[Hashable] | None = None,
-        skipna: bool = True,
+        skipna_evaluation_dims: DimOrDimsT | None = None,
+        skipna: bool | None = None,
+        min_count: int | None = None,
         tolerance: float = 0.01,
     ) -> xr.Dataset:
         """Downscale timeseries along a dimension using a basket defined on a broader timeseries.
@@ -271,17 +310,30 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
           If the downscaling should only be done on a subset of the Dataset while
           retaining all other values unchanged, give a selection dictionary. The
           downscaling will be done on ``ds.loc[sel]``.
-        skipna_evaluation_dims: list of str, optional
-          Dimensions which should be evaluated to determine if NA values should be
-          skipped entirely if missing fully. Only one of ``skipna`` and
-          ``skipna_evaluation_dims`` may be given, and because ``skipna`` defaults to
-          ``True``, you have to pass ``skipna=False`` explicitly when using
-          ``skipna_evaluation_dims``.
-        skipna: bool, default True
-          If true it will be passed on to xarray's ds.sum function with min_count=1 for
-          the calculation of the basket.
-          The effect is that NA values in a sum will be ignored and treated as zero
-          in the sum unless all values are NA which results in NA.
+        skipna_evaluation_dims: str or list of str, optional
+          Dimension(s) to evaluate along to determine if values should be skipped.
+          Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
+          If all values along the specified dimensions are NA, the values are skipped,
+          other NA values are not skipped and will lead to NA in the corresponding
+          result.
+        skipna: bool, optional
+          If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+          missing values lead to NA in the sum. By default (``None``), missing values are
+          skipped for float dtypes; other dtypes either do not have a sentinel missing value
+          (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+          ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+          supplied.
+        min_count: int, optional
+          The minimal number of non-NA values in a sum that is necessary for a non-NA
+          result. This only has an effect if NA values are skipped, i.e. it has no effect
+          if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+          values are skipped, so that summing only NA values gives NA. As an example: you
+          sum data for a region for a certain sector, gas and year. If ``skipna=False``,
+          all countries in the region need to have non-NA data for that sector, gas,
+          year combination. If ``skipna=True`` and ``min_count=1`` then one country with
+          non-NA data is enough for a non-NA result. All NA values will be treated as
+          zero. If ``min_count=0`` all NA values will be treated as zero
+          also if there is no single non-NA value in the data that is to be summed.
         tolerance: float
           If given it overrides the default tolerance for deviations of sums of
           individual timeseries to given aggregate timeseries. Default is 0.01 (1%)
@@ -296,15 +348,15 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         -------
         downscaled: xr.Dataset
         """
-        if self._ds.pr.has_processing_info():
-            raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
-            )
+        skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
 
+        tracked = has_processing_info(self._ds)
+        ensure_complete_processing_info(self._ds)
+        data = self._ds.pr.without_processing_info()
         downscaled = self._ds.copy()
-        for var in self._ds.data_vars:
-            downscaled[var] = downscaled[var].pr.downscale_timeseries(
+        contents = {dim: list(basket_contents)}
+        for var in data.data_vars:
+            downscaled[var] = data[var].pr.downscale_timeseries(
                 dim=dim,
                 basket=basket,
                 basket_contents=basket_contents,
@@ -312,7 +364,24 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
                 sel=sel,
                 skipna_evaluation_dims=skipna_evaluation_dims,
                 skipna=skipna,
+                min_count=min_count,
                 tolerance=tolerance,
+            )
+            if not tracked:
+                continue
+            processing_infos = self._ds[processing_variable_name(var)]
+            downscaled[processing_variable_name(var)] = record_step(
+                downscaled[var],
+                previous=[(data[var], processing_infos)],
+                # the shares are derived from all basket contents
+                parents=[
+                    processing_infos.pr.loc[{dim: basket}],
+                    combine_histories(
+                        processing_infos.pr.loc[contents], dim, data=data[var].pr.loc[contents]
+                    ),
+                ],
+                function="downscale_timeseries",
+                description=f"downscaled from {dim}={basket!r}",
             )
 
         return downscaled
@@ -324,8 +393,9 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         basket_contents: Sequence[Hashable],
         check_consistency: bool = True,
         sel: dict[Hashable, Sequence] | None = None,
-        skipna_evaluation_dims: Sequence[Hashable] | None = None,
-        skipna: bool = True,
+        skipna_evaluation_dims: DimOrDimsT | None = None,
+        skipna: bool | None = None,
+        min_count: int | None = None,
         tolerance: float = 0.01,
     ) -> xr.Dataset:
         """Downscale a gas basket defined on a broader timeseries to its contents
@@ -364,17 +434,30 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
           If the downscaling should only be done on a subset of the Dataset while
           retaining all other values unchanged, give a selection dictionary. The
           downscaling will be done on ``ds.loc[sel]``.
-        skipna_evaluation_dims: list of str, optional
-          Dimensions which should be evaluated to determine if NA values should be
-          skipped entirely if missing fully. Only one of ``skipna`` and
-          ``skipna_evaluation_dims`` may be given, and because ``skipna`` defaults to
-          ``True``, you have to pass ``skipna=False`` explicitly when using
-          ``skipna_evaluation_dims``.
-        skipna: bool, default True
-          If true it will be passed on to xarray's ds.sum function with min_count=1 for
-          the calculation of the basket.
-          The effect is that NA values in a sum will be ignored and treated as zero
-          in the sum unless all values are NA which results in NA.
+        skipna_evaluation_dims: str or list of str, optional
+          Dimension(s) to evaluate along to determine if values should be skipped.
+          Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
+          If all values along the specified dimensions are NA, the values are skipped,
+          other NA values are not skipped and will lead to NA in the corresponding
+          result.
+        skipna: bool, optional
+          If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+          missing values lead to NA in the sum. By default (``None``), missing values are
+          skipped for float dtypes; other dtypes either do not have a sentinel missing value
+          (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+          ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+          supplied.
+        min_count: int, optional
+          The minimal number of non-NA values in a sum that is necessary for a non-NA
+          result. This only has an effect if NA values are skipped, i.e. it has no effect
+          if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+          values are skipped, so that summing only NA values gives NA. As an example: you
+          sum data for a region for a certain sector, gas and year. If ``skipna=False``,
+          all countries in the region need to have non-NA data for that sector, gas,
+          year combination. If ``skipna=True`` and ``min_count=1`` then one country with
+          non-NA data is enough for a non-NA result. All NA values will be treated as
+          zero. If ``min_count=0`` all NA values will be treated as zero
+          also if there is no single non-NA value in the data that is to be summed.
         tolerance: float
           If given it overrides the default tolerance for deviations of sums of
           individual timeseries to given aggregate timeseries. Default is 0.01 (1%)
@@ -383,13 +466,8 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         -------
         downscaled: xr.Dataset
         """
-        if self._ds.pr.has_processing_info():
-            raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
-            )
-
-        ds_sel = select_no_scalar_dimension(self._ds, sel)
+        data = self._ds.pr.without_processing_info()
+        ds_sel = select_no_scalar_dimension(data, sel)
 
         basket_contents_converted = xr.Dataset()
         basket_da = ds_sel[basket]
@@ -397,18 +475,12 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
             da: xr.DataArray = ds_sel[var]
             basket_contents_converted[var] = da.pr.convert_to_gwp_like(like=basket_da)
 
-        if skipna_evaluation_dims is not None:
-            if skipna:
-                raise ValueError(
-                    "Only one of 'skipna' and 'skipna_evaluation_dims' may be supplied, not both."
-                )
-            else:
-                skipna = None
+        skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
 
         basket_sum = basket_contents_converted.pr.sum(
             dim="entity",
             skipna=skipna,
-            min_count=1,
+            min_count=min_count,
             skipna_evaluation_dims=skipna_evaluation_dims,
         )
 
@@ -446,7 +518,7 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
             basket_sum = basket_contents_converted.pr.sum(
                 dim="entity",
                 skipna=skipna,
-                min_count=1,
+                min_count=min_count,
                 skipna_evaluation_dims=skipna_evaluation_dims,
             )
 
@@ -475,7 +547,32 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
                     downscaled[var].pint.to(ds_sel[var].pint.units)
                 )
 
-        return self._ds.pr.fillna(downscaled_converted)
+        result = data.pr.fillna(downscaled_converted)
+        if not has_processing_info(self._ds):
+            return result
+
+        ensure_complete_processing_info(self._ds)
+        processing = {var: self._ds[processing_variable_name(var)] for var in data.data_vars}
+        parents = [
+            processing[basket],
+            # the shares are derived from all basket contents
+            combine_histories(
+                xr.concat([processing[var] for var in basket_contents], "variable"),
+                "variable",
+                data=xr.concat([data[var].pr.dequantify() for var in basket_contents], "variable"),
+            ),
+        ]
+        for var in result.data_vars:
+            if var in basket_contents:
+                processing[var] = record_step(
+                    result[var],
+                    previous=[(data[var], processing[var])],
+                    parents=parents,
+                    function="downscale_gas_timeseries",
+                    description=f"downscaled from {basket!r}",
+                )
+            result[processing_variable_name(var)] = processing[var]
+        return result
 
     def downscale_timeseries_by_shares(
         self,
@@ -511,9 +608,11 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         xr.Dataset
             A new dataset with variables downscaled along `dim` using the provided shares.
         """
-        ds = self._ds.copy()
+        ensure_complete_processing_info(self._ds)
+        ensure_complete_processing_info_of_other(self._ds, basket_contents_shares)
+        ds = self._ds.pr.without_processing_info()
         downscaled_dict = {}
-        for var in self._ds.data_vars:
+        for var in ds.data_vars:
             if isinstance(basket_contents_shares, xr.Dataset):
                 # if the reference does not specify shares for this variable, skip it
                 if var not in basket_contents_shares.data_vars:
@@ -529,7 +628,29 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
                 basket_contents_shares=basket_contents_shares_arr,
             )
 
-        return xr.Dataset(downscaled_dict).assign_attrs(ds.attrs)
+        result = xr.Dataset(downscaled_dict).assign_attrs(ds.attrs)
+        contents = {dim: list(basket_contents)}
+        if not has_processing_info(self._ds):
+            return result
+        for var in downscaled_dict:
+            name = processing_variable_name(var)
+            processing_infos = self._ds[name]
+            result[name] = record_step(
+                result[var],
+                previous=[(ds[var], processing_infos)],
+                parents=[
+                    processing_infos.pr.loc[{dim: basket}],
+                    # the shares are normalised over all basket contents
+                    combine_histories(
+                        basket_contents_shares[name].pr.loc[contents],
+                        dim,
+                        data=basket_contents_shares[var].pr.loc[contents],
+                    ),
+                ],
+                function="downscale_timeseries_by_shares",
+                description=f"downscaled from {dim}={basket!r} using shares",
+            )
+        return result
 
 
 def generate_error_message(da_error: xr.DataArray) -> str:

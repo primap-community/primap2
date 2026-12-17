@@ -1,4 +1,5 @@
-from collections.abc import Hashable, Iterable, Mapping, Sequence
+import functools
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 
@@ -10,6 +11,14 @@ from loguru import logger
 from ._accessor_base import BaseDataArrayAccessor, BaseDatasetAccessor
 from ._data_format import split_var_name
 from ._dim_names import dim_names
+from ._processing_info import (
+    combine_histories,
+    ensure_complete_processing_info,
+    has_processing_info,
+    processing_variable_name,
+    record_step,
+    records_processing_step,
+)
 from ._selection import alias_dims
 from ._types import DatasetOrDataArray, DimOrDimsT
 from ._units import ureg
@@ -42,6 +51,49 @@ def select_no_scalar_dimension(
             "sel={'axis': ['value']} instead."
         )
     return selection
+
+
+def resolve_skipna(
+    obj: DatasetOrDataArray,
+    skipna: bool | None,
+    skipna_evaluation_dims: DimOrDimsT | None,
+    min_count: int | None,
+) -> tuple[DatasetOrDataArray, bool | None, int | None]:
+    """Resolve the ``skipna``, ``skipna_evaluation_dims``, and ``min_count`` arguments.
+
+    This implements the rules shared by all primap2 functions which sum data:
+
+    * Only one of ``skipna`` and ``skipna_evaluation_dims`` may be supplied.
+    * If ``skipna_evaluation_dims`` is supplied, values which are NA along all of the
+      given dimensions are filled with zero, and all other NA values are not skipped.
+    * Otherwise, unless ``skipna=False``, ``min_count`` defaults to 1, so that summing
+      only NA values gives NA instead of zero.
+
+    Parameters
+    ----------
+    obj: xr.Dataset or xr.DataArray
+      The data which will be summed.
+    skipna: bool, optional
+    skipna_evaluation_dims: str or list of str, optional
+    min_count: int, optional
+
+    Returns
+    -------
+    obj, skipna, min_count
+      The data to sum (with NA values filled if ``skipna_evaluation_dims`` is given)
+      and the ``skipna`` and ``min_count`` arguments to pass on to xarray's ``sum``.
+    """
+    if skipna is not None and skipna_evaluation_dims is not None:
+        raise ValueError(
+            "Only one of 'skipna' and 'skipna_evaluation_dims' may be supplied, not both."
+        )
+
+    if skipna_evaluation_dims is not None:
+        return obj.pr.fill_all_na(dim=skipna_evaluation_dims, value=0), False, min_count
+
+    if skipna is not False and min_count is None:
+        min_count = 1
+    return obj, skipna, min_count
 
 
 class DataArrayAggregationAccessor(BaseDataArrayAccessor):
@@ -148,10 +200,12 @@ class DataArrayAggregationAccessor(BaseDataArrayAccessor):
           arguments can be supplied. Supplying ``reduce_to_dim="dim_1"`` is therefore
           equivalent to giving ``dim=set(da.dims) - {"dim_1"}``, but more legible.
         skipna: bool, optional
-          If ``True`` (default), skip missing values (as marked by NaN). By default, only
-          skips missing values for float dtypes; other dtypes either do not
-          have a sentinel missing value (int) or ``skipna=True`` has not been
-          implemented (``object``, ``datetime64`` or ``timedelta64``).
+          If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+          missing values lead to NA in the sum. By default (``None``), missing values are
+          skipped for float dtypes; other dtypes either do not have a sentinel missing value
+          (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+          ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+          supplied.
         skipna_evaluation_dims: str or list of str, optional
           Dimension(s) to evaluate along to determine if values should be skipped.
           Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
@@ -160,10 +214,12 @@ class DataArrayAggregationAccessor(BaseDataArrayAccessor):
           result.
         keep_attrs: bool, optional
           Keep the attr metadata (default True).
-        min_count: int (default None, but set to 1 unless skipna=False)
+        min_count: int, optional
           The minimal number of non-NA values in a sum that is necessary for a non-NA
-          result. This only has an effect if NA values are skipped. As an example: you sum data
-          for a region for a certain sector, gas and year. If ``skipna=False``,
+          result. This only has an effect if NA values are skipped, i.e. it has no effect
+          if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+          values are skipped, so that summing only NA values gives NA. As an example: you
+          sum data for a region for a certain sector, gas and year. If ``skipna=False``,
           all countries in the region need to have non-NA data for that sector, gas,
           year combination. If ``skipna=True`` and ``min_count=1`` then one country with
           non-NA data is enough for a non-NA result. All NA values will be treated as
@@ -180,18 +236,7 @@ class DataArrayAggregationAccessor(BaseDataArrayAccessor):
         """
         dim = self._reduce_dim(dim, reduce_to_dim)
 
-        if skipna is not None and skipna_evaluation_dims is not None:
-            raise ValueError(
-                "Only one of 'skipna' and 'skipna_evaluation_dims' may be supplied, not both."
-            )
-
-        if skipna_evaluation_dims is not None:
-            skipna = False
-            da = self.fill_all_na(dim=skipna_evaluation_dims, value=0)
-        else:
-            da = self._da
-            if skipna is not False and min_count is None:
-                min_count = 1
+        da, skipna, min_count = resolve_skipna(self._da, skipna, skipna_evaluation_dims, min_count)
 
         return da.sum(dim=dim, skipna=skipna, keep_attrs=keep_attrs, min_count=min_count)
 
@@ -231,8 +276,9 @@ class DataArrayAggregationAccessor(BaseDataArrayAccessor):
             ],
         ],
         tolerance: float | None = 0.01,
-        skipna: bool | None = True,
-        min_count: int | None = 1,
+        skipna: bool | None = None,
+        skipna_evaluation_dims: DimOrDimsT | None = None,
+        min_count: int | None = None,
     ) -> xr.DataArray:
         """
         Manually aggregate data for coordinates
@@ -271,14 +317,24 @@ class DataArrayAggregationAccessor(BaseDataArrayAccessor):
         tolerance:
             non-default tolerance for merging (default = 0.01 (1%))
         skipna: bool, optional
-            If ``True`` (default), skip missing values (as marked by NaN). By default, only
-            skips missing values for ``float`` dtypes; other dtypes either do not
-            have a sentinel missing value (int) or ``skipna=True`` has not been
-            implemented (``object``, ``datetime64`` or ``timedelta64``).
-        min_count: int, default 1
+            If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+            missing values lead to NA in the sum. By default (``None``), missing values are
+            skipped for float dtypes; other dtypes either do not have a sentinel missing value
+            (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+            ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+            supplied.
+        skipna_evaluation_dims: str or list of str, optional
+            Dimension(s) to evaluate along to determine if values should be skipped.
+            Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
+            If all values along the specified dimensions are NA, the values are skipped,
+            other NA values are not skipped and will lead to NA in the corresponding
+            result.
+        min_count: int, optional
             The minimal number of non-NA values in a sum that is necessary for a non-NA
-            result. This only has an effect if NA values are skipped. As an example: you sum data
-            for a region for a certain sector, gas and year. If ``skipna=False``,
+            result. This only has an effect if NA values are skipped, i.e. it has no effect
+            if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+            values are skipped, so that summing only NA values gives NA. As an example: you
+            sum data for a region for a certain sector, gas and year. If ``skipna=False``,
             all countries in the region need to have non-NA data for that sector, gas,
             year combination. If ``skipna=True`` and ``min_count=1`` then one country with
             non-NA data is enough for a non-NA result. All NA values will be treated as
@@ -291,6 +347,31 @@ class DataArrayAggregationAccessor(BaseDataArrayAccessor):
                 Input array, but with aggregated values for coordinates / dimensions as
                 specified in the agg_info dict
 
+        """
+        return self._add_aggregates_coordinates(
+            agg_info=agg_info,
+            tolerance=tolerance,
+            skipna=skipna,
+            skipna_evaluation_dims=skipna_evaluation_dims,
+            min_count=min_count,
+        )
+
+    def _add_aggregates_coordinates(
+        self,
+        *,
+        agg_info,
+        tolerance: float | None,
+        skipna: bool | None,
+        skipna_evaluation_dims: DimOrDimsT | None,
+        min_count: int | None,
+        on_rule: Callable[..., None] | None = None,
+    ) -> xr.DataArray:
+        """Implementation of add_aggregates_coordinates.
+
+        ``on_rule`` is called after each applied rule with the keyword arguments
+        ``before`` and ``after`` (the dequantified data), ``dim``, ``value`` (the
+        aggregated value along ``dim``), ``selection`` (the selection of the summed
+        data) and ``sources`` (the summed values along ``dim``).
         """
         # dequantify for improved speed. Unit handling is not necessary as we
         # work with one DataArray and thus the unit is the same for all
@@ -344,7 +425,10 @@ class DataArrayAggregationAccessor(BaseDataArrayAccessor):
                         )
                     sel.update({coordinate: source_values_present})
                     data_agg = da_out.pr.loc[sel].pr.sum(
-                        dim=coordinate, skipna=skipna, min_count=min_count
+                        dim=coordinate,
+                        skipna=skipna,
+                        skipna_evaluation_dims=skipna_evaluation_dims,
+                        min_count=min_count,
                     )
                     if not data_agg.isnull().all():
                         data_agg = data_agg.expand_dims([full_coord_name])
@@ -372,7 +456,17 @@ class DataArrayAggregationAccessor(BaseDataArrayAccessor):
                                         f"Additional coordinate {add_coord!r} specified but not "
                                         f"present in data"
                                     )
+                        da_before = da_out
                         da_out = da_out.pr.merge(data_agg, tolerance=rule_tolerance)
+                        if on_rule is not None:
+                            on_rule(
+                                before=da_before,
+                                after=da_out,
+                                dim=full_coord_name,
+                                value=value_to_aggregate,
+                                selection=sel,
+                                sources=source_values_present,
+                            )
                     else:
                         logger.info(
                             f"All input data nan for '{value_to_aggregate}' in "
@@ -406,18 +500,23 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
         ).all()
 
     @alias_dims(["dim"])
+    @records_processing_step(
+        "self",
+        function="fill_all_na",
+        description="all values along {dim!r} were NA, filled with {value}",
+    )
     def fill_all_na(self, dim: DimOrDimsT, value=0) -> xr.Dataset:
         """Fill NA values only where all values along the specified dimension(s) are NA.
 
-        Example: if you have a Dataset with dimensions ``time`` and ``positions``,
-        filling it along ``time`` will only fill those values where all time-points are
-        NA in each DataArray.
+        Example: if you have a Dataset with dimensions ``time``, ``positions`` and ``sector``,
+        filling it along ``time`` will only fill those combinations of ``positions`` and
+        ``sector`` for which all values along ``time`` are NA.
 
         Parameters
         ----------
         dim: str or list of str
-          Dimension(s) to evaluate. NA values are only filled if all values along these
-          dimension(s) are also NA.
+          Dimension(s) to evaluate. NA values are only filled if all values whose coordinates only
+          differ in these dimension(s) are also NA.
         value: optional
           Fill value to use. Default: 0.
 
@@ -425,12 +524,6 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
         -------
         filled : xr.Dataset
         """
-        if self._ds.pr.has_processing_info():
-            raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
-            )
-
         return self._ds.map(self._apply_fill_all_na, dim=dim, value=value, keep_attrs=True)
 
     def _reduce_dim(
@@ -453,7 +546,7 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
 
     @alias_dims(["dim"], wraps=xr.Dataset.any)
     def any(self, *args, **kwargs):
-        return self._ds.any(*args, **kwargs)
+        return self._ds.pr.without_processing_info().any(*args, **kwargs)
 
     @alias_dims(["dim", "reduce_to_dim"], additional_allowed_values=["entity"])
     def count(
@@ -474,6 +567,8 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
            `count` will be applied along all other dimensions (including ``entity``).
         3. If you specify ``entity`` in "dim", the Dataset is converted to a DataArray
            and counted along the data variables.
+
+        Processing information is ignored.
 
         Parameters
         ----------
@@ -501,11 +596,12 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
             counted : xr.Dataset or xr.DataArray if "entity" in dims.
         """
         dim = self._reduce_dim(dim, reduce_to_dim)
+        ds = self._ds.pr.without_processing_info()
 
         if dim is not None and "entity" in dim:
             ndim = set(dim) - {"entity"}
 
-            ds = self._ds.count(dim=ndim, keep_attrs=keep_attrs, **kwargs)
+            ds = ds.count(dim=ndim, keep_attrs=keep_attrs, **kwargs)
 
             if not ds.pr._all_vars_all_dimensions():
                 raise NotImplementedError(
@@ -515,7 +611,7 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
 
             return ds.to_array("entity").sum(dim="entity", keep_attrs=True)
         else:
-            return self._ds.count(dim=dim, keep_attrs=keep_attrs, **kwargs)
+            return ds.count(dim=dim, keep_attrs=keep_attrs, **kwargs)
 
     @alias_dims(["dim", "reduce_to_dim"], additional_allowed_values=["entity"])
     def sum(
@@ -551,6 +647,10 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
         reproduces the behaviour of primap1. Pass ``min_count=0`` explicitly to get
         xarray's behaviour of summing only NA values to zero.
 
+        Each summed timeseries gets a processing step whose parents are the histories of
+        the summed timeseries which contain data. Summing along "time" or "entity" is not
+        supported for datasets with processing information.
+
         Parameters
         ----------
         dim: str or list of str, optional
@@ -564,10 +664,12 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
           equivalent to giving ``dim=set(da.dims) + {"entity"} - {"dim_1"}``, but more
           legible.
         skipna: bool, optional
-          If ``True`` (default), skip missing values (as marked by NaN). By default, only
-          skips missing values for float dtypes; other dtypes either do not
-          have a sentinel missing value (int) or ``skipna=True`` has not been
-          implemented (``object``, ``datetime64`` or ``timedelta64``).
+          If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+          missing values lead to NA in the sum. By default (``None``), missing values are
+          skipped for float dtypes; other dtypes either do not have a sentinel missing value
+          (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+          ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+          supplied.
         skipna_evaluation_dims: str or list of str, optional
           Dimension(s) to evaluate along to determine if values should be skipped.
           Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
@@ -576,10 +678,12 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
           result.
         keep_attrs: bool, optional
           Keep the attr metadata (default True).
-        min_count: int (default None, but set to 1 unless skipna=False)
+        min_count: int, optional
           The minimal number of non-NA values in a sum that is necessary for a non-NA
-          result. This only has an effect if NA values are skipped. As an example: you sum data
-          for a region for a certain sector, gas and year. If ``skipna=False``,
+          result. This only has an effect if NA values are skipped, i.e. it has no effect
+          if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+          values are skipped, so that summing only NA values gives NA. As an example: you
+          sum data for a region for a certain sector, gas and year. If ``skipna=False``,
           all countries in the region need to have non-NA data for that sector, gas,
           year combination. If ``skipna=True`` and ``min_count=1`` then one country with
           non-NA data is enough for a non-NA result. All NA values will be treated as
@@ -594,28 +698,20 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
         -------
         summed : xr.DataArray | xr.Dataset
         """
-        if self._ds.pr.has_processing_info():
-            raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
-            )
-
         dim = self._reduce_dim(dim, reduce_to_dim)
 
-        if skipna is not None and skipna_evaluation_dims is not None:
-            raise ValueError(
-                "Only one of 'skipna' and 'skipna_evaluation_dims' may be supplied, not both."
-            )
-
-        if skipna_evaluation_dims is not None:
-            skipna = False
-            ds = self.fill_all_na(dim=skipna_evaluation_dims, value=0)
-        else:
-            ds = self._ds
-            if skipna is not False and min_count is None:
-                min_count = 1
+        ds, skipna, min_count = resolve_skipna(
+            self._ds.pr.without_processing_info(), skipna, skipna_evaluation_dims, min_count
+        )
 
         if dim is not None and "entity" in dim:
+            if self._ds.pr.has_processing_info():
+                raise NotImplementedError(
+                    "Summing along the entity dimension gives a DataArray, which can not "
+                    "carry processing information. Consider wrapping the call in a "
+                    "ds.pr.processing_step() block and assigning the result to a variable of "
+                    "the block's dataset, or use ds.pr.without_processing_info() first."
+                )
             ndim = set(dim) - {"entity"}
 
             ds = ds.sum(dim=ndim, skipna=skipna, keep_attrs=keep_attrs, min_count=min_count)
@@ -628,8 +724,29 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
             return ds.to_array("entity").sum(
                 dim="entity", skipna=skipna, keep_attrs=keep_attrs, min_count=min_count
             )
-        else:
-            return ds.sum(dim=dim, skipna=skipna, keep_attrs=keep_attrs, min_count=min_count)
+        summed = ds.sum(dim=dim, skipna=skipna, keep_attrs=keep_attrs, min_count=min_count)
+        if not has_processing_info(self._ds):
+            return summed
+        ensure_complete_processing_info(self._ds)
+        for var in summed.data_vars:
+            name = processing_variable_name(var)
+            summed_dims = [x for x in self._ds[var].dims if dim is None or x in dim]
+            if not summed_dims:
+                summed[name] = self._ds[name]
+                continue
+            if "time" in summed_dims:
+                raise NotImplementedError(
+                    "Summing along 'time' gives values which are not timeseries, so they "
+                    "can not carry processing information. Use "
+                    "ds.pr.without_processing_info() first."
+                )
+            summed[name] = record_step(
+                summed[var],
+                parents=[combine_histories(self._ds[name], summed_dims, data=self._ds[var])],
+                function="sum",
+                description=f"sum along {summed_dims!r}",
+            )
+        return summed
 
     def gas_basket_contents_sum(
         self,
@@ -657,20 +774,24 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
           The unit to use for the result. If not given, we use the unit of the existing
           basket, or if the basket does not exist ``Gg CO2 / year``.
         skipna: bool, optional
-          If ``True`` (default), skip missing values (as marked by NaN). By default, only
-          skips missing values for float dtypes; other dtypes either do not
-          have a sentinel missing value (int) or ``skipna=True`` has not been
-          implemented (``object``, ``datetime64`` or ``timedelta64``).
+          If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+          missing values lead to NA in the sum. By default (``None``), missing values are
+          skipped for float dtypes; other dtypes either do not have a sentinel missing value
+          (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+          ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+          supplied.
         skipna_evaluation_dims: str or list of str, optional
           Dimension(s) to evaluate along to determine if values should be skipped.
           Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
           If all values along the specified dimensions are NA, the values are skipped,
           other NA values are not skipped and will lead to NA in the corresponding
           result.
-        min_count: int (default None, but set to 1 unless skipna=False)
+        min_count: int, optional
           The minimal number of non-NA values in a sum that is necessary for a non-NA
-          result. This only has an effect if NA values are skipped. As an example: you sum data
-          for a region for a certain sector, gas and year. If ``skipna=False``,
+          result. This only has an effect if NA values are skipped, i.e. it has no effect
+          if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+          values are skipped, so that summing only NA values gives NA. As an example: you
+          sum data for a region for a certain sector, gas and year. If ``skipna=False``,
           all countries in the region need to have non-NA data for that sector, gas,
           year combination. If ``skipna=True`` and ``min_count=1`` then one country with
           non-NA data is enough for a non-NA result. All NA values will be treated as
@@ -683,8 +804,10 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
         """
         if self._ds.pr.has_processing_info():
             raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
+                "The result is a DataArray, which can not carry processing information. "
+                "Consider using ds.pr.add_aggregates_variables() instead, or wrapping the "
+                "call in a ds.pr.processing_step() block and assigning the result to a "
+                "variable of the block's dataset."
             )
 
         basket_contents_converted = xr.Dataset()
@@ -745,20 +868,24 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
           retaining all other values unchanged, give a selection dictionary. The
           filling will be done on ``ds.loc[sel]``.
         skipna: bool, optional
-          If ``True`` (default), skip missing values (as marked by NaN). By default, only
-          skips missing values for float dtypes; other dtypes either do not
-          have a sentinel missing value (int) or ``skipna=True`` has not been
-          implemented (``object``, ``datetime64`` or ``timedelta64``).
+          If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+          missing values lead to NA in the sum. By default (``None``), missing values are
+          skipped for float dtypes; other dtypes either do not have a sentinel missing value
+          (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+          ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+          supplied.
         skipna_evaluation_dims: str or list of str, optional
           Dimension(s) to evaluate along to determine if values should be skipped.
           Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
           If all values along the specified dimensions are NA, the values are skipped,
           other NA values are not skipped and will lead to NA in the corresponding
           result.
-        min_count: int (default None, but set to 1 unless skipna=False)
+        min_count: int, optional
           The minimal number of non-NA values in a sum that is necessary for a non-NA
-          result. This only has an effect if NA values are skipped. As an example: you sum data
-          for a region for a certain sector, gas and year. If ``skipna=False``,
+          result. This only has an effect if NA values are skipped, i.e. it has no effect
+          if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+          values are skipped, so that summing only NA values gives NA. As an example: you
+          sum data for a region for a certain sector, gas and year. If ``skipna=False``,
           all countries in the region need to have non-NA data for that sector, gas,
           year combination. If ``skipna=True`` and ``min_count=1`` then one country with
           non-NA data is enough for a non-NA result. All NA values will be treated as
@@ -771,8 +898,10 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
         """
         if self._ds.pr.has_processing_info():
             raise NotImplementedError(
-                "Dataset contains processing information, this is not supported yet. "
-                "Use ds.pr.remove_processing_info()."
+                "The result is a DataArray, which can not carry processing information. "
+                "Consider using ds.pr.add_aggregates_variables() instead, or wrapping the "
+                "call in a ds.pr.processing_step() block and assigning the result to a "
+                "variable of the block's dataset."
             )
 
         ds_sel = select_no_scalar_dimension(self._ds, sel)
@@ -796,8 +925,9 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
             ],
         ],
         tolerance: float | None = 0.01,
-        skipna: bool | None = True,
-        min_count: int | None = 1,
+        skipna: bool | None = None,
+        skipna_evaluation_dims: DimOrDimsT | None = None,
+        min_count: int | None = None,
     ) -> xr.Dataset:
         """
         Manually aggregate data for coordinates
@@ -836,14 +966,24 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
         tolerance:
             non-default tolerance for merging (default = 0.01 (1%))
         skipna: bool, optional
-            If ``True`` (default), skip missing values (as marked by NaN). By default, only
-            skips missing values for float dtypes; other dtypes either do not
-            have a sentinel missing value (int) or ``skipna=True`` has not been
-            implemented (``object``, ``datetime64`` or ``timedelta64``).
-        min_count: int, default 1
+            If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+            missing values lead to NA in the sum. By default (``None``), missing values are
+            skipped for float dtypes; other dtypes either do not have a sentinel missing value
+            (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+            ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+            supplied.
+        skipna_evaluation_dims: str or list of str, optional
+            Dimension(s) to evaluate along to determine if values should be skipped.
+            Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
+            If all values along the specified dimensions are NA, the values are skipped,
+            other NA values are not skipped and will lead to NA in the corresponding
+            result.
+        min_count: int, optional
             The minimal number of non-NA values in a sum that is necessary for a non-NA
-            result. This only has an effect if NA values are skipped. As an example: you sum data
-            for a region for a certain sector, gas and year. If ``skipna=False``,
+            result. This only has an effect if NA values are skipped, i.e. it has no effect
+            if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+            values are skipped, so that summing only NA values gives NA. As an example: you
+            sum data for a region for a certain sector, gas and year. If ``skipna=False``,
             all countries in the region need to have non-NA data for that sector, gas,
             year combination. If ``skipna=True`` and ``min_count=1`` then one country with
             non-NA data is enough for a non-NA result. All NA values will be treated as
@@ -856,16 +996,43 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
                 Input with added aggregated values for coordinates / dimensions as
                 specified in the agg_info dict
         """
-        ds_out = self._ds.copy(deep=True)
-        for var in ds_out.data_vars:
+        data = self._ds.pr.without_processing_info()
+        ds_out = data.copy(deep=True)
+        tracked = has_processing_info(self._ds)
+        ensure_complete_processing_info(self._ds)
+        # the processing information of each variable after the last applied rule
+        processing_infos: dict[Hashable, xr.DataArray] = {}
+
+        def record_rule(var, *, before, after, dim, value, selection, sources):
+            histories = combine_histories(
+                processing_infos[var].pr.loc[selection], dim, data=before.pr.loc[selection]
+            )
+            processing_infos[var] = record_step(
+                after,
+                previous=[(before, processing_infos[var])],
+                parents=[histories.expand_dims({dim: [value]})],
+                function="add_aggregates_coordinates",
+                description=f"aggregated from {dim}={list(sources)!r}",
+            )
+
+        for var in data.data_vars:
+            if tracked:
+                processing_infos[var] = self._ds[processing_variable_name(var)]
             ds_out = ds_out.pr.merge(
-                ds_out[var].pr.add_aggregates_coordinates(
+                data[var].pr._add_aggregates_coordinates(
                     agg_info=agg_info,
                     tolerance=tolerance,
                     skipna=skipna,
+                    skipna_evaluation_dims=skipna_evaluation_dims,
                     min_count=min_count,
+                    on_rule=functools.partial(record_rule, var) if tracked else None,
                 )
             )
+
+        # assigning aligns the processing information with coordinates added by merging
+        # other variables
+        for var, var_processing_infos in processing_infos.items():
+            ds_out[processing_variable_name(var)] = var_processing_infos
 
         return ds_out
 
@@ -876,8 +1043,9 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
             list[str] | dict[str, float | str | list[str] | dict[str, str | list[str]]],
         ],
         tolerance: float | None = 0.01,
-        skipna: bool | None = True,
-        min_count: int | None = 1,
+        skipna: bool | None = None,
+        skipna_evaluation_dims: DimOrDimsT | None = None,
+        min_count: int | None = None,
     ) -> xr.Dataset:
         """
         Creates or fills gas baskets
@@ -914,14 +1082,24 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
         tolerance:
             non-default tolerance for merging (default = 0.01 (1%))
         skipna: bool, optional
-            If ``True`` (default), skip missing values (as marked by NaN). By default, only
-            skips missing values for float dtypes; other dtypes either do not
-            have a sentinel missing value (int) or ``skipna=True`` has not been
-            implemented (``object``, ``datetime64`` or ``timedelta64``).
-        min_count: int, default 1
+            If ``True``, skip missing values (as marked by NaN) when summing. If ``False``,
+            missing values lead to NA in the sum. By default (``None``), missing values are
+            skipped for float dtypes; other dtypes either do not have a sentinel missing value
+            (int) or ``skipna=True`` has not been implemented (``object``, ``datetime64`` or
+            ``timedelta64``). Only one of ``skipna`` and ``skipna_evaluation_dims`` can be
+            supplied.
+        skipna_evaluation_dims: str or list of str, optional
+            Dimension(s) to evaluate along to determine if values should be skipped.
+            Only one of ``skipna`` and ``skipna_evaluation_dims`` can be supplied.
+            If all values along the specified dimensions are NA, the values are skipped,
+            other NA values are not skipped and will lead to NA in the corresponding
+            result.
+        min_count: int, optional
             The minimal number of non-NA values in a sum that is necessary for a non-NA
-            result. This only has an effect if NA values are skipped. As an example: you sum data
-            for a region for a certain sector, gas and year. If ``skipna=False``,
+            result. This only has an effect if NA values are skipped, i.e. it has no effect
+            if ``skipna=False`` or ``skipna_evaluation_dims`` is given. Defaults to 1 if NA
+            values are skipped, so that summing only NA values gives NA. As an example: you
+            sum data for a region for a certain sector, gas and year. If ``skipna=False``,
             all countries in the region need to have non-NA data for that sector, gas,
             year combination. If ``skipna=True`` and ``min_count=1`` then one country with
             non-NA data is enough for a non-NA result. All NA values will be treated as
@@ -933,7 +1111,14 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
             xr.Dataset
                 Input with aggregated gas baskets added
         """
-        ds_out = self._ds.copy(deep=True)
+        tracked = has_processing_info(self._ds)
+        ensure_complete_processing_info(self._ds)
+        ds_out = self._ds.pr.without_processing_info().copy(deep=True)
+        processing_infos = {
+            var: self._ds[processing_variable_name(var)]
+            for var in ds_out.data_vars
+            if processing_variable_name(var) in self._ds
+        }
         variables_present = set(ds_out.data_vars)
         for basket, current_basket_config in gas_baskets.items():
             if isinstance(current_basket_config, dict):
@@ -965,6 +1150,7 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
                         basket=basket,
                         basket_contents=basket_contents_present,
                         skipna=skipna,
+                        skipna_evaluation_dims=skipna_evaluation_dims,
                         min_count=min_count,
                     )
                 else:
@@ -972,10 +1158,12 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
                         basket=basket,
                         basket_contents=basket_contents_present,
                         skipna=skipna,
+                        skipna_evaluation_dims=skipna_evaluation_dims,
                         min_count=min_count,
                     )
 
-                if basket in ds_out.data_vars:
+                before = ds_out[basket] if basket in ds_out.data_vars else None
+                if before is not None:
                     ds_out[basket] = ds_out[basket].pr.merge(
                         basket_da,
                         tolerance=tolerance_basket,
@@ -983,7 +1171,41 @@ class DatasetAggregationAccessor(BaseDatasetAccessor):
                 else:
                     ds_out[basket] = basket_da
                 variables_present.add(basket)
+                if tracked:
+                    self._record_basket(
+                        ds_out=ds_out,
+                        processing_infos=processing_infos,
+                        basket=basket,
+                        basket_contents=basket_contents_present,
+                        before=before,
+                    )
             else:
                 logger.info(f"{basket} not created. No input data present.")
 
+        for var, var_processing_infos in processing_infos.items():
+            ds_out[processing_variable_name(var)] = var_processing_infos
         return ds_out
+
+    @staticmethod
+    def _record_basket(
+        *,
+        ds_out: xr.Dataset,
+        processing_infos: dict[Hashable, xr.DataArray],
+        basket: str,
+        basket_contents: Sequence[str],
+        before: xr.DataArray | None,
+    ) -> None:
+        """Update the processing information of the basket after it was aggregated from
+        its contents."""
+        contents = combine_histories(
+            xr.concat([processing_infos[var] for var in basket_contents], "variable"),
+            "variable",
+            data=xr.concat([ds_out[var].pr.dequantify() for var in basket_contents], "variable"),
+        )
+        processing_infos[basket] = record_step(
+            ds_out[basket],
+            previous=[] if before is None else [(before, processing_infos[basket])],
+            parents=[contents],
+            function="add_aggregates_variables",
+            description=f"aggregated {basket} from {list(basket_contents)!r}",
+        )
