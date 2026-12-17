@@ -22,11 +22,6 @@ from ._units import ureg
 # Needed for downscaling operations
 xr.set_options(use_numbagg=True)
 
-# TODO:
-#  Make sure sel is used everywhere
-#  harmonize the treatment of processing info and the order of operations in
-#   general (use of "tracked" etc)
-
 
 def _deprecated_skipna_false_with_evaluation_dims(
     skipna: bool | None, skipna_evaluation_dims: DimOrDimsT | None
@@ -578,8 +573,8 @@ class DataArrayDownscalingAccessor(BaseDataArrayAccessor):
         downscaled: xr.DataArray
         """
         da_sel = select_no_scalar_dimension(self._da, sel)
-
         da_key_sel = select_no_scalar_dimension(da_key, sel)
+
         basket_contents_da = da_key_sel.loc[{dim: basket_contents}]
         basket_da = da_sel.loc[{dim: basket}]
 
@@ -696,8 +691,9 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         tracked = has_processing_info(self._ds)
         ensure_complete_processing_info(self._ds)
         data = self._ds.pr.without_processing_info()
-        downscaled = data.copy()
         contents = {dim: list(basket_contents)}
+        downscaled = data.copy()
+
         for var in data.data_vars:
             downscaled[var] = data[var].pr.downscale_timeseries(
                 dim=dim,
@@ -810,9 +806,11 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         -------
         downscaled: xr.Dataset
         """
+        skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
+
+        ensure_complete_processing_info(self._ds)
         data = self._ds.pr.without_processing_info()
         ds_sel = select_no_scalar_dimension(data, sel)
-        skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
 
         downscaled = _downscale_gas_timeseries_core(
             basket_da=ds_sel[basket],
@@ -830,7 +828,6 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         if not has_processing_info(self._ds):
             return result
 
-        ensure_complete_processing_info(self._ds)
         processing = {var: self._ds[processing_variable_name(var)] for var in data.data_vars}
         parents = [
             processing[basket],
@@ -947,9 +944,9 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         tracked = has_processing_info(self._ds)
         ensure_complete_processing_info(self._ds)
         ensure_complete_processing_info_of_other(self._ds, ds_key)
-
         data = self._ds.pr.without_processing_info()
         downscaled = data.copy()
+
         for var in data.data_vars:
             if var in ds_key.data_vars:
                 downscaled = downscaled.pr.merge(
@@ -1069,11 +1066,14 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         -------
         downscaled: xr.Dataset
         """
+        skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
+
+        ensure_complete_processing_info(self._ds)
+        ensure_complete_processing_info_of_other(self._ds, ds_key)
         data = self._ds.pr.without_processing_info()
         key = ds_key.pr.without_processing_info()
         ds_sel = select_no_scalar_dimension(data, sel)
         ds_key_sel = select_no_scalar_dimension(key, sel)
-        skipna = _deprecated_skipna_false_with_evaluation_dims(skipna, skipna_evaluation_dims)
 
         downscaled = _downscale_gas_timeseries_core(
             basket_da=ds_sel[basket],
@@ -1091,8 +1091,6 @@ class DatasetDownscalingAccessor(BaseDatasetAccessor):
         if not has_processing_info(self._ds):
             return result
 
-        ensure_complete_processing_info(self._ds)
-        ensure_complete_processing_info_of_other(self._ds, ds_key)
         processing = {var: self._ds[processing_variable_name(var)] for var in data.data_vars}
         parents = [
             processing[basket],
