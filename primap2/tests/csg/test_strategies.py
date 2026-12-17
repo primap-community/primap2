@@ -384,7 +384,7 @@ def test_localLS_strategy():
     expected_ts[10] = expected_ts[10] * 0.2
     xr.testing.assert_allclose(expected_ts, result_ts)
     assert len(result_descriptions) == 1
-    assert result_descriptions[0].time == np.array(["1850"], dtype=np.datetime64)
+    assert result_descriptions[0].time == (primap2.TimeRange("1850", "1850"),)
     assert (
         result_descriptions[0].description == "The following gaps have been filled: "
         "gap 1850-01-01T00 - 1850-01-01T00: filled for times ['1850-01-01T00']; "
@@ -398,9 +398,12 @@ def test_localLS_strategy():
     ).fill(ts=ts, fill_ts=fill_ts, fill_ts_repr="B")
     xr.testing.assert_allclose(expected_ts, result_ts)
     assert len(result_descriptions) == 1
-    assert all(
-        result_descriptions[0].time == np.array(["1850", "1870", "1871"], dtype=np.datetime64)
+    assert result_descriptions[0].time == (
+        primap2.TimeRange("1850", "1850"),
+        primap2.TimeRange("1870", "1870"),
+        primap2.TimeRange("1871", "1871"),
     )
+
     assert (
         result_descriptions[0].description == "The following gaps have been filled: "
         "gap 1850-01-01T00 - 1850-01-01T00: filled for times ['1850-01-01T00'];  "
@@ -421,8 +424,10 @@ def test_localLS_strategy():
     expected_ts[0] = 1
     expected_ts[20:22] = 1
     xr.testing.assert_allclose(expected_ts, result_ts)
-    assert all(
-        result_descriptions[0].time == np.array(["1850", "1870", "1871"], dtype=np.datetime64)
+    assert result_descriptions[0].time == (
+        primap2.TimeRange("1850", "1850"),
+        primap2.TimeRange("1870", "1870"),
+        primap2.TimeRange("1871", "1871"),
     )
     assert (
         result_descriptions[0].description
@@ -490,8 +495,10 @@ def test_localLS_strategy_allow_negative():
     expected_ts[0] = -1
     expected_ts[20:22] = 1
     xr.testing.assert_allclose(expected_ts, result_ts)
-    assert all(
-        result_descriptions[0].time == np.array(["1850", "1870", "1871"], dtype=np.datetime64)
+    assert result_descriptions[0].time == (
+        primap2.TimeRange("1850", "1850"),
+        primap2.TimeRange("1870", "1870"),
+        primap2.TimeRange("1871", "1871"),
     )
     assert (
         result_descriptions[0].description == "The following gaps have been filled: "
