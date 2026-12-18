@@ -30,7 +30,7 @@ dependencies = [
     "pint>=0.24.4",
     "pint_xarray>=0.4",
     "numpy>=2.2.0",
-    "pandas>=2.3.0",
+    "pandas>=3.0.0",
     "openscm_units>=0.6",
     "loguru>=0.7",
     "scipy>=1.14.0",
@@ -44,6 +44,7 @@ dependencies = [
     "msgpack>=1",
     "climate_categories>=0.10.2",
     "pandas-stubs~=3.0.5",
+    "scipy-stubs~=1.18.1",
 ]
 
 [project.urls]
