@@ -64,9 +64,9 @@ source priorities and matching algorithms.
     csg.GlobalLSStrategy
     csg.LocalLSStrategy
     csg.LocalTrendsStrategy
+    csg.MatchParameters
     csg.ParameterConstraint
     csg.ParameterRange
-    csg.MatchParameters
     csg.PriorityDefinition
     csg.RuleSet
     csg.RuleViolation

@@ -215,7 +215,7 @@ def test_create_composite_source_processing_info(opulent_processing_ds):
             strategies=[({}, primap2.csg.SubstitutionStrategy())]
         ),
         result_prio_coords={"source": {"value": "composed"}},
-        limit_coords={"variable": "CO2", "category": ["0", "1"]},
+        limit_coords={"variable": ["CO2"], "category": ["0", "1"]},
         progress_bar=None,
     )
 
