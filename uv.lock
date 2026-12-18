@@ -3168,7 +3168,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.2.0" },
     { name = "openpyxl", specifier = ">=3.1" },
     { name = "openscm-units", specifier = ">=0.6" },
-    { name = "pandas", specifier = ">=2.3.0" },
+    { name = "pandas", specifier = ">=3.0.0" },
     { name = "pandas-stubs", specifier = "~=3.0.5" },
     { name = "pint", specifier = ">=0.24.4" },
     { name = "pint-xarray", specifier = ">=0.4" },
